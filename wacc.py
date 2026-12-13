@@ -75,9 +75,20 @@ def stiahni_financne_data(ticker):
         "mena": info.get("currency") or info.get("financialCurrency") or "USD",
         "market_cap": float(market_cap),
         "beta_yahoo": info.get("beta"),
+        "info": info,
         "vysledovka": t.income_stmt,
         "suvaha": t.balance_sheet,
+        "cashflow": _bezpecne(lambda: t.cashflow),
     }
+
+
+def _bezpecne(funkcia):
+    """Zavolá funkciu a pri chybe vráti prázdny DataFrame (niektoré výkazy nemusia existovať)."""
+    try:
+        vysledok = funkcia()
+        return vysledok if isinstance(vysledok, pd.DataFrame) else pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
 
 
 def bezrizikova_sadzba(symbol="^TNX"):
@@ -181,6 +192,10 @@ def analyza_wacc(ticker, index="^GSPC", roky=5, mrp=PREDVOLENA_MRP, rf=None):
         "beta_r2": beta["r2"], "beta_yahoo": firma["beta_yahoo"], "zdroj_rd": zdroj_rd,
         "ceny": ceny, "vynosy": vynosy,
     })
+    try:
+        vysledok["ukazovatele"] = fundamentalne_ukazovatele(firma, beta=beta["beta"], wacc=vysledok["WACC"])
+    except Exception:                                # ukazovatele nesmú zhodiť výpočet WACC
+        vysledok["ukazovatele"] = pd.DataFrame()
     return vysledok
 
 
@@ -195,3 +210,203 @@ def citlivost_wacc(vysledok, bety, mrps):
             tabulka.loc[f"{b:.2f}", f"{m:.1%}"] = v["wE"] * re + v["wD"] * v["Rd_po_dani"]
     tabulka.index.name = "beta"
     return tabulka
+
+
+# ---------------------------------------------------------------------------
+# 4. Fundamentálne ukazovatele (rentabilita, likvidita, zadlženie, valuácia...)
+# ---------------------------------------------------------------------------
+# Každý ukazovateľ: (kategória, názov, formát, vzorec/popis)
+#   formát: "pct" = percentá, "x" = násobok, "mena" = suma v mld., "cislo" = číslo
+UKAZOVATELE = [
+    ("Veľkosť", "Tržby", "mena", "Total Revenue"),
+    ("Veľkosť", "EBITDA", "mena", "zisk pred úrokmi, daňami a odpismi"),
+    ("Veľkosť", "Čistý zisk", "mena", "Net Income"),
+    ("Veľkosť", "Voľný cash flow (FCF)", "mena", "prevádzkový CF − CAPEX"),
+    ("Veľkosť", "Celkové aktíva", "mena", "Total Assets"),
+    ("Veľkosť", "Trhová kapitalizácia", "mena", "cena × počet akcií"),
+    ("Veľkosť", "Enterprise value (EV)", "mena", "market cap + dlh − hotovosť"),
+    ("Rentabilita", "ROA", "pct", "čistý zisk / celkové aktíva"),
+    ("Rentabilita", "ROE", "pct", "čistý zisk / vlastný kapitál"),
+    ("Rentabilita", "ROIC", "pct", "EBIT × (1 − t) / investovaný kapitál"),
+    ("Rentabilita", "Hrubá marža", "pct", "hrubý zisk / tržby"),
+    ("Rentabilita", "Prevádzková marža", "pct", "prevádzkový zisk (EBIT) / tržby"),
+    ("Rentabilita", "EBITDA marža", "pct", "EBITDA / tržby"),
+    ("Rentabilita", "Čistá marža", "pct", "čistý zisk / tržby"),
+    ("Rentabilita", "FCF marža", "pct", "FCF / tržby"),
+    ("Rast", "Rast tržieb (YoY)", "pct", "tržby t / tržby t−1 − 1"),
+    ("Rast", "Rast čistého zisku (YoY)", "pct", "čistý zisk t / čistý zisk t−1 − 1"),
+    ("Rast", "Rast EPS (YoY)", "pct", "EPS t / EPS t−1 − 1"),
+    ("Likvidita", "Bežná likvidita (current ratio)", "x", "obežné aktíva / krátkodobé záväzky"),
+    ("Likvidita", "Pohotová likvidita (quick ratio)", "x", "(obežné aktíva − zásoby) / krátkodobé záväzky"),
+    ("Likvidita", "Okamžitá likvidita (cash ratio)", "x", "hotovosť / krátkodobé záväzky"),
+    ("Zadlženie", "Dlh / vlastný kapitál (D/E)", "x", "celkový dlh / vlastný kapitál"),
+    ("Zadlženie", "Dlh / aktíva", "pct", "celkový dlh / celkové aktíva"),
+    ("Zadlženie", "Čistý dlh / EBITDA", "x", "(dlh − hotovosť) / EBITDA"),
+    ("Zadlženie", "Úrokové krytie", "x", "EBIT / úrokové náklady"),
+    ("Zadlženie", "Finančná páka (aktíva / VK)", "x", "celkové aktíva / vlastný kapitál"),
+    ("Efektivita", "Obrat aktív", "x", "tržby / celkové aktíva"),
+    ("Efektivita", "Doba obratu pohľadávok (dni)", "cislo", "pohľadávky / tržby × 365"),
+    ("Valuácia", "P/E", "x", "cena / zisk na akciu (TTM)"),
+    ("Valuácia", "Forward P/E", "x", "cena / očakávaný zisk na akciu"),
+    ("Valuácia", "PEG", "x", "P/E / očakávaný rast zisku"),
+    ("Valuácia", "P/B", "x", "cena / účtovná hodnota na akciu"),
+    ("Valuácia", "P/S", "x", "market cap / tržby"),
+    ("Valuácia", "EV/EBITDA", "x", "enterprise value / EBITDA"),
+    ("Valuácia", "EV/Tržby", "x", "enterprise value / tržby"),
+    ("Valuácia", "FCF výnos", "pct", "FCF / market cap"),
+    ("Valuácia", "Dividendový výnos", "pct", "dividenda na akciu / cena"),
+    ("Riziko a kapitál", "Beta (vlastný výpočet)", "cislo", "cov(Ra, Rm) / var(Rm)"),
+    ("Riziko a kapitál", "WACC", "pct", "vážená priemerná cena kapitálu"),
+]
+KATEGORIE = list(dict.fromkeys(k for k, *_ in UKAZOVATELE))
+
+
+def _podiel(a, b):
+    """Bezpečné delenie – ak chýba čitateľ alebo menovateľ (alebo je 0), vráti None."""
+    if a is None or b is None or b == 0 or pd.isna(a) or pd.isna(b):
+        return None
+    return float(a) / float(b)
+
+
+def _rast(nove, stare):
+    """Medziročná zmena; pri zápornom základe nemá percentuálny rast zmysel."""
+    if nove is None or stare is None or stare <= 0:
+        return None
+    return float(nove) / float(stare) - 1
+
+
+def _ukazovatele_za_rok(vys, suv, cf, i):
+    """Ukazovatele z ročných výkazov pre stĺpec i (0 = posledný rok)."""
+    p = lambda vykaz, nazvy, j=i: polozka(vykaz, nazvy, j)
+    trzby = p(vys, ["Total Revenue", "Operating Revenue"])
+    hruby = p(vys, ["Gross Profit"])
+    ebit = p(vys, ["EBIT", "Operating Income"])
+    prev_zisk = p(vys, ["Operating Income", "EBIT"])
+    ebitda = p(vys, ["EBITDA", "Normalized EBITDA"])
+    cisty = p(vys, ["Net Income", "Net Income Common Stockholders"])
+    eps = p(vys, ["Diluted EPS", "Basic EPS"])
+    urok = p(vys, ["Interest Expense", "Interest Expense Non Operating"])
+    dan = p(vys, ["Tax Provision"])
+    pred_zdanenim = p(vys, ["Pretax Income"])
+
+    aktiva = p(suv, ["Total Assets"])
+    vk = p(suv, ["Stockholders Equity", "Common Stock Equity"])
+    ob_aktiva = p(suv, ["Current Assets"])
+    kr_zavazky = p(suv, ["Current Liabilities"])
+    zasoby = p(suv, ["Inventory"]) or 0.0
+    hotovost = p(suv, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
+    dlh = p(suv, ["Total Debt"]) or 0.0
+    inv_kapital = p(suv, ["Invested Capital"])
+    pohladavky = p(suv, ["Accounts Receivable", "Receivables"])
+
+    ocf = p(cf, ["Operating Cash Flow"])
+    capex = p(cf, ["Capital Expenditure"])
+    fcf = p(cf, ["Free Cash Flow"])
+    if fcf is None and ocf is not None:
+        fcf = ocf + (capex or 0.0)                   # CAPEX je vo výkaze záporný
+
+    t = np.clip(_podiel(dan, pred_zdanenim), 0, 0.4) if _podiel(dan, pred_zdanenim) else PREDVOLENA_DAN
+    if inv_kapital is None and vk is not None:
+        inv_kapital = vk + dlh                       # investovaný kapitál = VK + dlh
+    cisty_dlh = dlh - (hotovost or 0.0)
+
+    return {
+        "Tržby": trzby, "EBITDA": ebitda, "Čistý zisk": cisty, "Voľný cash flow (FCF)": fcf,
+        "Celkové aktíva": aktiva,
+        "ROA": _podiel(cisty, aktiva),
+        "ROE": _podiel(cisty, vk) if vk and vk > 0 else None,
+        "ROIC": _podiel(ebit * (1 - t), inv_kapital) if ebit is not None and inv_kapital and inv_kapital > 0 else None,
+        "Hrubá marža": _podiel(hruby, trzby),
+        "Prevádzková marža": _podiel(prev_zisk, trzby),
+        "EBITDA marža": _podiel(ebitda, trzby),
+        "Čistá marža": _podiel(cisty, trzby),
+        "FCF marža": _podiel(fcf, trzby),
+        "Rast tržieb (YoY)": _rast(trzby, p(vys, ["Total Revenue", "Operating Revenue"], i + 1)),
+        "Rast čistého zisku (YoY)": _rast(cisty, p(vys, ["Net Income", "Net Income Common Stockholders"], i + 1)),
+        "Rast EPS (YoY)": _rast(eps, p(vys, ["Diluted EPS", "Basic EPS"], i + 1)),
+        "Bežná likvidita (current ratio)": _podiel(ob_aktiva, kr_zavazky),
+        "Pohotová likvidita (quick ratio)": _podiel(ob_aktiva - zasoby, kr_zavazky) if ob_aktiva is not None else None,
+        "Okamžitá likvidita (cash ratio)": _podiel(hotovost, kr_zavazky),
+        "Dlh / vlastný kapitál (D/E)": _podiel(dlh, vk) if vk and vk > 0 else None,
+        "Dlh / aktíva": _podiel(dlh, aktiva),
+        "Čistý dlh / EBITDA": _podiel(cisty_dlh, ebitda) if ebitda and ebitda > 0 else None,
+        "Úrokové krytie": _podiel(ebit, abs(urok)) if urok else None,
+        "Finančná páka (aktíva / VK)": _podiel(aktiva, vk) if vk and vk > 0 else None,
+        "Obrat aktív": _podiel(trzby, aktiva),
+        "Doba obratu pohľadávok (dni)": _podiel(pohladavky * 365, trzby) if pohladavky is not None else None,
+    }
+
+
+def _ukazovatele_aktualne(info, rocne, market_cap, beta, wacc):
+    """Aktuálne hodnoty: valuácia z trhovej ceny (Yahoo info), ostatné z posledného roka."""
+    info = info or {}
+    cena = info.get("currentPrice") or info.get("regularMarketPrice")
+    ev = info.get("enterpriseValue")
+    trzby = info.get("totalRevenue") or rocne.get("Tržby")
+    ebitda = info.get("ebitda") or rocne.get("EBITDA")
+    fcf = rocne.get("Voľný cash flow (FCF)")
+    dividenda = info.get("dividendRate") or info.get("trailingAnnualDividendRate")
+
+    akt = dict(rocne)
+    akt.update({
+        "Trhová kapitalizácia": market_cap,
+        "Enterprise value (EV)": ev,
+        "P/E": info.get("trailingPE"),
+        "Forward P/E": info.get("forwardPE"),
+        "PEG": info.get("trailingPegRatio") or info.get("pegRatio"),
+        "P/B": info.get("priceToBook"),
+        "P/S": info.get("priceToSalesTrailing12Months") or _podiel(market_cap, trzby),
+        "EV/EBITDA": info.get("enterpriseToEbitda") or (_podiel(ev, ebitda) if ebitda and ebitda > 0 else None),
+        "EV/Tržby": info.get("enterpriseToRevenue") or _podiel(ev, trzby),
+        "FCF výnos": _podiel(fcf, market_cap),
+        "Dividendový výnos": _podiel(dividenda, cena) if dividenda else 0.0,
+        "Beta (vlastný výpočet)": beta,
+        "WACC": wacc,
+    })
+    return akt
+
+
+def fundamentalne_ukazovatele(firma, beta=None, wacc=None, pocet_rokov=4):
+    """
+    Tabuľka fundamentálnych ukazovateľov.
+
+    Riadky = ukazovatele, stĺpce: kategória, formát, vzorec, „Aktuálne“ a posledné roky
+    z ročných výkazov (napr. 2025, 2024, ...). Hodnoty sú čísla (bez formátovania),
+    chýbajúce údaje sú NaN.
+    """
+    vys, suv = firma["vysledovka"], firma["suvaha"]
+    cf = firma.get("cashflow", pd.DataFrame())
+    if vys is None or vys.empty:
+        raise ValueError("Výsledovka nie je dostupná – ukazovatele sa nedajú spočítať.")
+
+    roky = [str(pd.Timestamp(d).year) for d in vys.columns[:pocet_rokov]]
+    stlpce = {}
+    for i, rok in enumerate(roky):
+        stlpce[rok] = _ukazovatele_za_rok(vys, suv, cf, i)
+    aktualne = _ukazovatele_aktualne(firma.get("info"), stlpce[roky[0]],
+                                     firma.get("market_cap"), beta, wacc)
+
+    riadky = []
+    for kategoria, nazov, fmt, vzorec in UKAZOVATELE:
+        riadok = {"ukazovateľ": nazov, "kategória": kategoria, "formát": fmt, "vzorec": vzorec,
+                  "Aktuálne": aktualne.get(nazov)}
+        for rok in roky:
+            riadok[rok] = stlpce[rok].get(nazov)
+        riadky.append(riadok)
+    tabulka = pd.DataFrame(riadky).set_index("ukazovateľ")
+    ciselne = ["Aktuálne"] + roky
+    tabulka[ciselne] = tabulka[ciselne].apply(pd.to_numeric, errors="coerce")
+    return tabulka
+
+
+def formatuj_hodnotu(hodnota, fmt, mena="USD"):
+    """Naformátuje číslo podľa typu ukazovateľa (na zobrazenie v tabuľke)."""
+    if hodnota is None or pd.isna(hodnota):
+        return "–"
+    if fmt == "pct":
+        return f"{hodnota:.1%}"
+    if fmt == "x":
+        return f"{hodnota:.2f}×"
+    if fmt == "mena":
+        return f"{hodnota / 1e9:,.2f} mld. {mena}".replace(",", " ")
+    return f"{hodnota:.2f}"

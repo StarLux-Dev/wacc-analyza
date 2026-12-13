@@ -33,6 +33,28 @@ $$WACC = \frac{E}{V} R_e + \frac{D}{V} R_d (1 - t), \qquad V = E + D$$
 | $R_d$ | úrokové náklady / priemerný dlh za 2 roky (inak $r_f$ + 1,5 %) | `income_stmt`, `balance_sheet` |
 | $t$ | daň / zisk pred zdanením, orezané na 0–40 % (inak 21 %) | `income_stmt` |
 
+## Fundamentálne ukazovatele
+
+Na začiatku aplikácie je prehľadná tabuľka fundamentálnych ukazovateľov firmy
+(aktuálna hodnota + vývoj za posledné 4 fiškálne roky z ročných výkazov):
+
+| Kategória | Ukazovatele |
+|---|---|
+| Veľkosť | tržby, EBITDA, čistý zisk, voľný cash flow, aktíva, market cap, EV |
+| Rentabilita | ROA, ROE, ROIC, hrubá / prevádzková / EBITDA / čistá / FCF marža |
+| Rast | medziročný rast tržieb, čistého zisku a EPS |
+| Likvidita | bežná (current), pohotová (quick), okamžitá (cash) likvidita |
+| Zadlženie | D/E, dlh / aktíva, čistý dlh / EBITDA, úrokové krytie, finančná páka |
+| Efektivita | obrat aktív, doba obratu pohľadávok |
+| Valuácia | P/E, forward P/E, PEG, P/B, P/S, EV/EBITDA, EV/tržby, FCF výnos, dividendový výnos |
+| Riziko a kapitál | beta (vlastný výpočet), WACC |
+
+V bočnom paneli (**Filter ukazovateľov**) si používateľ vyberie kategórie a konkrétne
+ukazovatele, zapne/vypne vývoj po rokoch a zobrazenie vzorcov. Pod tabuľkou je graf
+vývoja zvoleného ukazovateľa v čase. Ukazovatele počíta funkcia
+`wacc.fundamentalne_ukazovatele()`; valuačné násobky sa berú z aktuálnej ceny (`info`),
+ostatné z výkazov `income_stmt`, `balance_sheet` a `cashflow`.
+
 **Prečo yfinance:** nevyžaduje API kľúč, vracia `pandas.DataFrame` s cenami aj výkazmi,
 takže projekt sa dá spustiť kdekoľvek bez registrácie. Porovnanie s Alpha Vantage,
 Financial Modeling Prep a FRED je v notebooku (časť 2).
@@ -62,6 +84,7 @@ Projekt beží v Google Colab (Python 3.10+). Presnú verziu Pythonu a knižníc
 - neexistujúci ticker alebo chýbajúce ceny → zrozumiteľná chybová hláška (aplikácia nespadne),
 - chýbajúce položky vo výkazoch → predvolené hodnoty (daň 21 %, $R_d = r_f$ + 1,5 %),
 - nedostupná bezriziková sadzba → 4 %,
+- chýbajúca položka pre ukazovateľ → v tabuľke „–“ (napr. ROE pri zápornom vlastnom kapitáli),
 - výsledky v aplikácii sa 1 hodinu cachujú, aby sa zbytočne nezaťažovalo API.
 
 ## Obmedzenia

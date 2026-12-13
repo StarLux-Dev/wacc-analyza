@@ -35,6 +35,15 @@ mrp = st.sidebar.slider("Trhová riziková prémia MRP (%)", min_value=3.0, max_
                         value=5.0, step=0.25) / 100
 spusti = st.sidebar.button("Vypočítať WACC", type="primary")
 
+# Filter fundamentálnych ukazovateľov (ROA, ROE, marže, likvidita, zadlženie, valuácia...)
+st.sidebar.header("Filter ukazovateľov")
+vybrane_kategorie = st.sidebar.multiselect("Kategórie", wacc.KATEGORIE, default=wacc.KATEGORIE)
+moznosti = [nazov for kat, nazov, *_ in wacc.UKAZOVATELE if kat in vybrane_kategorie]
+vybrane_ukazovatele = st.sidebar.multiselect("Ukazovatele", moznosti, default=moznosti,
+                                             help="Odober ukazovatele, ktoré nechceš vidieť v tabuľke.")
+zobraz_roky = st.sidebar.toggle("Vývoj po rokoch (ročné výkazy)", value=True)
+zobraz_vzorce = st.sidebar.toggle("Zobraziť vzorce", value=False)
+
 st.sidebar.caption(f"Python {sys.version.split()[0]} · dáta: Yahoo Finance (yfinance {wacc.yf.__version__})")
 
 # ---------------------------------------------------------------------------
@@ -64,6 +73,63 @@ ti, ix = v["ticker"], v["index"]
 
 st.subheader(f"{v['nazov']} ({ti})")
 st.caption(f"Sektor: {v['sektor']} · mena: {v['mena']} · index: {ix}")
+
+# ---------------------------------------------------------------------------
+# Prehľad fundamentálnych ukazovateľov
+# ---------------------------------------------------------------------------
+st.subheader("Prehľad fundamentálnych ukazovateľov")
+uk = v.get("ukazovatele")
+if uk is None or uk.empty:
+    st.warning("Fundamentálne ukazovatele sa nepodarilo spočítať (chýbajú výkazy).")
+elif not vybrane_ukazovatele:
+    st.info("Vo filtri vpravo nie je vybraný žiadny ukazovateľ.")
+else:
+    uk = uk.loc[[u for u in vybrane_ukazovatele if u in uk.index]]
+    roky_stlpce = [c for c in uk.columns if c.isdigit()]
+
+    # Rýchly prehľad – kľúčové ukazovatele ako metriky (len tie, ktoré sú vo filtri)
+    kluc = [u for u in ["ROA", "ROE", "Čistá marža", "P/E", "EV/EBITDA", "Dlh / vlastný kapitál (D/E)"]
+            if u in uk.index]
+    if kluc:
+        for stlpec, nazov in zip(st.columns(len(kluc)), kluc):
+            r = uk.loc[nazov]
+            predch = r[roky_stlpce[1]] if len(roky_stlpce) > 1 and r["formát"] == "pct" else None
+            zmena = (r["Aktuálne"] - predch) if predch is not None and pd.notna(predch) \
+                and pd.notna(r["Aktuálne"]) else None
+            stlpec.metric(nazov, wacc.formatuj_hodnotu(r["Aktuálne"], r["formát"], v["mena"]),
+                          delta=f"{zmena * 100:+.1f} p. b." if zmena is not None else None,
+                          help=r["vzorec"])
+
+    # Tabuľka – hodnoty naformátované podľa typu ukazovateľa
+    stlpce = ["Aktuálne"] + (roky_stlpce if zobraz_roky else [])
+    zobrazenie = pd.DataFrame(index=uk.index)
+    zobrazenie["kategória"] = uk["kategória"]
+    for c in stlpce:
+        zobrazenie[c] = [wacc.formatuj_hodnotu(h, f, v["mena"]) for h, f in zip(uk[c], uk["formát"])]
+    if zobraz_vzorce:
+        zobrazenie["vzorec"] = uk["vzorec"]
+    st.dataframe(zobrazenie, width="stretch", height=min(38 * (len(zobrazenie) + 1), 900))
+    st.caption("„Aktuálne“ = valuačné násobky z aktuálnej ceny (Yahoo Finance), ostatné z posledného "
+               "ročného výkazu. Roky = fiškálne roky z ročných výkazov. „–“ = údaj nie je dostupný.")
+
+    # Graf vývoja vybraného ukazovateľa v čase
+    s_rokmi = [u for u in uk.index if uk.loc[u, roky_stlpce].notna().sum() >= 2]
+    if s_rokmi:
+        g_uk = st.selectbox("Vývoj ukazovateľa v čase", s_rokmi,
+                            index=s_rokmi.index("ROE") if "ROE" in s_rokmi else 0)
+        r = uk.loc[g_uk]
+        rad = pd.DataFrame({"rok": roky_stlpce[::-1], "hodnota": r[roky_stlpce[::-1]].astype(float).values})
+        if r["formát"] == "mena":
+            rad["hodnota"] /= 1e9
+        fig = px.bar(rad, x="rok", y="hodnota", title=f"{g_uk} ({ti})",
+                     text_auto=".1%" if r["formát"] == "pct" else ".2f")
+        if r["formát"] == "pct":
+            fig.update_yaxes(tickformat=".0%")
+        fig.update_yaxes(title=f"mld. {v['mena']}" if r["formát"] == "mena" else "")
+        fig.update_xaxes(title="", type="category")
+        st.plotly_chart(fig, width="stretch")
+
+st.subheader("WACC")
 
 # Hlavné ukazovatele
 k1, k2, k3, k4, k5 = st.columns(5)
